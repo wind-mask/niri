@@ -1039,7 +1039,9 @@ impl Tty {
                 match event {
                     DrmEvent::VBlank(crtc) => {
                         let meta = meta.expect("VBlank events must have metadata");
-                        tty.on_vblank(&mut state.niri, node, crtc, meta);
+                        if let Some(output) = tty.on_vblank(&mut state.niri, node, crtc, meta) {
+                            state.signal_fifo(&output);
+                        }
                     }
                     DrmEvent::Error(error) => warn!("DRM error: {error}"),
                 };
@@ -2023,7 +2025,7 @@ impl Tty {
         node: DrmNode,
         crtc: crtc::Handle,
         meta: DrmEventMetadata,
-    ) {
+    ) -> Option<Output> {
         let span = tracy_client::span!("Tty::on_vblank");
 
         let now = get_monotonic_time();
@@ -2031,12 +2033,12 @@ impl Tty {
         let Some(device) = self.devices.get_mut(&node) else {
             // I've seen it happen.
             error!("missing device in vblank callback for crtc {crtc:?}");
-            return;
+            return None;
         };
 
         let Some(surface) = device.surfaces.get_mut(&crtc) else {
             error!("missing surface in vblank callback for crtc {crtc:?}");
-            return;
+            return None;
         };
 
         // Finish the Tracy frame, if any.
@@ -2094,12 +2096,12 @@ impl Tty {
             .cloned()
         else {
             error!("missing output in global space for {name}");
-            return;
+            return None;
         };
 
         let Some(output_state) = niri.output_state.get_mut(&output) else {
             error!("missing output state for {name}");
-            return;
+            return None;
         };
 
         let refresh_interval = output_state.frame_clock.refresh_interval();
@@ -2124,12 +2126,18 @@ impl Tty {
                         time: DrmEventTime::Monotonic(Duration::ZERO),
                     };
 
-                    let tty = state.backend.tty();
-                    tty.on_vblank(&mut state.niri, node, crtc, meta);
+                    if let Some(output) =
+                        state
+                            .backend
+                            .tty()
+                            .on_vblank(&mut state.niri, node, crtc, meta)
+                    {
+                        state.signal_fifo(&output);
+                    }
                 })
         {
             // Throttled.
-            return;
+            return None;
         }
 
         let redraw_needed = match mem::replace(&mut output_state.redraw_state, RedrawState::Idle) {
@@ -2224,8 +2232,45 @@ impl Tty {
             let monitors_active = niri.monitors_active && self.is_active();
             niri.send_frame_callbacks(&output, monitors_active);
         }
+
+        Some(output)
     }
 
+    fn on_estimated_vblank_timer(&self, niri: &mut Niri, output: Output) -> Output {
+        let span = tracy_client::span!("Tty::on_estimated_vblank_timer");
+
+        let name = output.name();
+        span.emit_text(&name);
+
+        let Some(output_state) = niri.output_state.get_mut(&output) else {
+            error!("missing output state for {name}");
+            return output;
+        };
+
+        // We waited for the timer, now we can send frame callbacks again.
+        output_state.frame_callback_sequence = output_state.frame_callback_sequence.wrapping_add(1);
+
+        match mem::replace(&mut output_state.redraw_state, RedrawState::Idle) {
+            RedrawState::Idle => unreachable!(),
+            RedrawState::Queued => unreachable!(),
+            RedrawState::WaitingForVBlank { .. } => unreachable!(),
+            RedrawState::WaitingForEstimatedVBlank(_) => (),
+            // The timer fired just in front of a redraw.
+            RedrawState::WaitingForEstimatedVBlankAndQueued(_) => {
+                output_state.redraw_state = RedrawState::Queued;
+                return output;
+            }
+        }
+
+        if output_state.unfinished_animations_remain {
+            niri.queue_redraw(&output);
+        } else {
+            let monitors_active = niri.monitors_active && self.is_active();
+            niri.send_frame_callbacks(&output, monitors_active);
+        }
+
+        output
+    }
 
     pub fn seat_name(&self) -> String {
         self.session.seat()
@@ -3897,6 +3942,54 @@ fn suspend() -> anyhow::Result<()> {
     .context("error suspending")?;
 
     Ok(())
+}
+
+fn queue_estimated_vblank_timer(
+    niri: &mut Niri,
+    output: Output,
+    target_presentation_time: Duration,
+) {
+    let output_state = niri.output_state.get_mut(&output).unwrap();
+    match mem::take(&mut output_state.redraw_state) {
+        RedrawState::Idle => unreachable!(),
+        RedrawState::Queued => (),
+        RedrawState::WaitingForVBlank { .. } => unreachable!(),
+        RedrawState::WaitingForEstimatedVBlank(token)
+        | RedrawState::WaitingForEstimatedVBlankAndQueued(token) => {
+            output_state.redraw_state = RedrawState::WaitingForEstimatedVBlank(token);
+            return;
+        }
+    }
+
+    let now = get_monotonic_time();
+    let mut duration = target_presentation_time.saturating_sub(now);
+
+    // No use setting a zero timer, since we'll send frame callbacks anyway right after the call to
+    // render(). This can happen for example with unknown presentation time from DRM.
+    if duration.is_zero() {
+        duration += output_state
+            .frame_clock
+            .refresh_interval()
+            // Unknown refresh interval, i.e. winit backend. Would be good to estimate it somehow
+            // but it's not that important for this code path.
+            .unwrap_or(Duration::from_micros(16_667));
+    }
+
+    trace!("queueing estimated vblank timer to fire in {duration:?}");
+
+    let timer = Timer::from_duration(duration);
+    let token = niri
+        .event_loop
+        .insert_source(timer, move |_, _, data| {
+            let output = data
+                .backend
+                .tty()
+                .on_estimated_vblank_timer(&mut data.niri, output.clone());
+            data.signal_fifo(&output);
+            TimeoutAction::Drop
+        })
+        .unwrap();
+    output_state.redraw_state = RedrawState::WaitingForEstimatedVBlank(token);
 }
 
 pub fn calculate_drm_mode_from_modeline(modeline: &Modeline) -> anyhow::Result<DrmMode> {
