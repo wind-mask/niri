@@ -29,6 +29,7 @@ use crate::layout::{
 };
 use crate::niri_render_elements;
 use crate::render_helpers::background_effect::BackgroundEffectElement;
+use crate::render_helpers::blend::BlendSurfaceRenderElement;
 use crate::render_helpers::border::BorderRenderElement;
 use crate::render_helpers::offscreen::OffscreenData;
 use crate::render_helpers::renderer::NiriRenderer;
@@ -753,6 +754,7 @@ impl LayoutElement for Mapped {
                     let view_rect = self.superres.view_rect();
                     for elem in elements {
                         let renderer = ctx.renderer.as_gles_renderer();
+                        let elem = elem.into_inner();
                         let raw_rect = elem.geometry(scale).to_f64().to_logical(scale);
                         let magnify = magnify.map(|magnify| {
                             magnify_element_rect(&magnify, window_location, raw_rect)
@@ -775,7 +777,7 @@ impl LayoutElement for Mapped {
                     }
                 }
                 None => {
-                    let mut push = |elem: WaylandSurfaceRenderElement<R>| push(elem.into());
+                    let mut push = |elem: BlendSurfaceRenderElement<R>| push(elem.into());
                     push_elements_from_surface_tree(
                         ctx.renderer,
                         surface,
