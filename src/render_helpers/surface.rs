@@ -8,7 +8,7 @@ use smithay::utils::{Logical, Physical, Point, Scale};
 use smithay::wayland::color::management::ColorManagementSurfaceCachedState;
 use smithay::wayland::compositor::{with_surface_tree_downward, TraversalAction};
 
-use super::blend::BlendSurfaceRenderElement;
+use super::blend::{BlendSurfaceRenderElement, ContentColor};
 use super::superres::{ResampleFilter, SuperResElement};
 use super::texture::TextureBuffer;
 use super::BakedBuffer;
@@ -104,7 +104,7 @@ pub fn push_elements_from_surface_tree<R>(
         scale,
         alpha,
         kind,
-        &mut |elem, content_hdr| BlendSurfaceRenderElement::new(elem, content_hdr),
+        &mut |elem, content| BlendSurfaceRenderElement::new(elem, content),
         push,
     );
 }
@@ -136,7 +136,7 @@ pub fn push_superres_elements_from_surface_tree<R>(
         alpha,
         kind,
         // 超分路径不经过 HDR 混合包装：元素由 SuperResElement 自行绘制。
-        &mut |elem, _content_hdr| SuperResElement::new(elem, filter),
+        &mut |elem, _content| SuperResElement::new(elem, filter),
         push,
     );
 }
@@ -152,7 +152,7 @@ fn push_elements_from_surface_tree_with<R, E>(
     kind: Kind,
     // Maps an element before pushing it. This lets callers wrap the elements, e.g. to draw them
     // with a different resampling kernel.
-    map: &mut dyn FnMut(WaylandSurfaceRenderElement<R>, bool) -> E,
+    map: &mut dyn FnMut(WaylandSurfaceRenderElement<R>, ContentColor) -> E,
     push: &mut dyn FnMut(E),
 ) where
     R: Renderer + ImportAll,
@@ -194,18 +194,20 @@ fn push_elements_from_surface_tree_with<R, E>(
 
                 if has_view {
                     // Content carrying an HDR image description is already encoded in the
-                    // output blend space and must not be re-encoded when composited.
-                    let content_hdr = states
-                        .cached_state
-                        .get::<ColorManagementSurfaceCachedState>()
-                        .current()
-                        .description
-                        .is_some_and(|desc| desc.is_hdr());
+                    // output blend space and must not be re-encoded when composited;
+                    // Windows-scRGB content instead needs the dedicated absolute encode.
+                    let content = ContentColor::from_description(
+                        states
+                            .cached_state
+                            .get::<ColorManagementSurfaceCachedState>()
+                            .current()
+                            .description,
+                    );
 
                     match WaylandSurfaceRenderElement::from_surface(
                         renderer, surface, states, location, alpha, kind,
                     ) {
-                        Ok(Some(surface)) => push(map(surface, content_hdr)),
+                        Ok(Some(surface)) => push(map(surface, content)),
                         Ok(None) => {} // surface is not mapped
                         Err(err) => {
                             warn!("failed to import surface: {}", err);
