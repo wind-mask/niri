@@ -170,7 +170,9 @@ use crate::protocols::gamma_control::GammaControlManagerState;
 use crate::protocols::mutter_x11_interop::MutterX11InteropManagerState;
 use crate::protocols::output_management::OutputManagementManagerState;
 use crate::protocols::screencopy::{Screencopy, ScreencopyBuffer, ScreencopyManagerState};
-use crate::render_helpers::blend::BlendSurfaceRenderElement;
+use crate::render_helpers::blend::{
+    set_sdr_capture_blend, BlendSurfaceRenderElement, DEFAULT_REFERENCE_LUMINANCE,
+};
 use crate::render_helpers::blur::BlurOptions;
 use crate::render_helpers::debug::push_opaque_regions;
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
@@ -2734,6 +2736,13 @@ impl Niri {
                 }
             }
         }
+    }
+
+    pub(crate) fn output_capture_reference_luminance(&self, output: &Output) -> f64 {
+        let desc = self.output_blend_description(output);
+        desc.luminances
+            .map(|(_, _, reference)| reference as f64)
+            .unwrap_or(DEFAULT_REFERENCE_LUMINANCE)
     }
 
     /// The image description we'd prefer a window to use, given the output it is on.
@@ -6477,10 +6486,16 @@ impl Niri {
 
                         screencopy.damage(damages);
 
-                        let render_result =
-                            screencopy
-                                .buffer()
-                                .render(renderer, damage_tracker, &elements, states);
+                        let reference_luminance =
+                            self.output_capture_reference_luminance(screencopy.output());
+                        let render_result = Self::render_for_screencopy_internal(
+                            renderer,
+                            damage_tracker,
+                            &elements,
+                            states,
+                            screencopy,
+                            reference_luminance,
+                        );
                         match render_result {
                             Ok(sync) => {
                                 queue.pop().submit_after_sync(false, sync, &self.event_loop);
@@ -6531,6 +6546,7 @@ impl Niri {
             elements.push(elem);
         });
 
+        let reference_luminance = self.output_capture_reference_luminance(output);
         let Some(damage_tracker) = self.screencopy_state.damage_tracker(manager) else {
             error!("screencopy queue must not be deleted as long as frames exist");
             bail!("screencopy queue missing");
@@ -6538,9 +6554,14 @@ impl Niri {
 
         let (_damages, states) =
             Self::damage_screencopy_internal(output, &elements, damage_tracker, &screencopy);
-        let res = screencopy
-            .buffer()
-            .render(renderer, damage_tracker, &elements, states);
+        let res = Self::render_for_screencopy_internal(
+            renderer,
+            damage_tracker,
+            &elements,
+            states,
+            &screencopy,
+            reference_luminance,
+        );
         let res = res.map(|sync| screencopy.submit_after_sync(false, sync, &self.event_loop));
 
         if res.is_err() {
@@ -6563,6 +6584,7 @@ impl Niri {
         buffer_size: Size<i32, BufferCoords>,
         elements: &[impl RenderElement<GlesRenderer>],
         states: RenderElementStates,
+        reference_luminance: f64,
         target_presentation_time: Duration,
     ) -> bool {
         let frame = s.pending_frame.take().unwrap();
@@ -6573,7 +6595,13 @@ impl Niri {
             return false;
         };
 
-        let res = capture_buffer.render(renderer, &mut s.damage_tracker, elements, states);
+        let res = capture_buffer.render(
+            renderer,
+            &mut s.damage_tracker,
+            elements,
+            states,
+            reference_luminance,
+        );
         match res {
             Ok(sync) => {
                 image_copy_capture_impl::frame_success_after_sync(
@@ -6609,6 +6637,7 @@ impl Niri {
         let size = mode.size;
         let scale: Scale<f64> = output.current_scale().fractional_scale().into();
         let transform = output.current_transform();
+        let reference_luminance = self.output_capture_reference_luminance(output);
 
         // Sessions with a single output only differ by whether they capture the
         // cursor, so at most two renders are needed regardless of how many
@@ -6672,6 +6701,7 @@ impl Niri {
                 buffer_size,
                 elements,
                 states,
+                reference_luminance,
                 target_presentation_time,
             ) {
                 // Report full damage next time.
@@ -6695,6 +6725,7 @@ impl Niri {
         let _span = tracy_client::span!("Niri::render_windows_for_image_copy_capture");
 
         let scale: Scale<f64> = output.current_scale().fractional_scale().into();
+        let reference_luminance = self.output_capture_reference_luminance(output);
 
         let mut sessions = mem::take(&mut self.image_copy_sessions);
         for s in &mut sessions {
@@ -6766,6 +6797,7 @@ impl Niri {
                 buffer_size,
                 &elements,
                 states,
+                reference_luminance,
                 target_presentation_time,
             ) {
                 // Report full damage next time.
@@ -6831,9 +6863,9 @@ impl Niri {
                 damage,
                 Transform::Normal,
                 placeholder_size,
-                wl_shm::Format::Xrgb8888,
                 empty,
                 states,
+                reference_luminance,
                 target_presentation_time,
             );
         }
@@ -6857,6 +6889,7 @@ impl Niri {
         let _span = tracy_client::span!("Niri::render_for_image_copy_cursor_capture");
 
         let scale: Scale<f64> = output.current_scale().fractional_scale().into();
+        let reference_luminance = self.output_capture_reference_luminance(output);
 
         // The cursor render is the same for all sessions on the output.
         let mut cached_cursor = None;
@@ -6921,7 +6954,15 @@ impl Niri {
                 continue;
             }
 
-            let res = render_to_shm(renderer, &mut s.damage_tracker, &buffer, elements, states);
+            let res = render_to_shm(
+                renderer,
+                &mut s.damage_tracker,
+                &buffer,
+                wl_shm::Format::Argb8888,
+                elements,
+                states,
+                reference_luminance,
+            );
             match res {
                 Ok(()) => {
                     s.session
@@ -7127,6 +7168,43 @@ impl Niri {
         damage_tracker.damage_output(1, elements).unwrap()
     }
 
+    #[allow(clippy::type_complexity)]
+    fn render_for_screencopy_internal(
+        renderer: &mut GlesRenderer,
+        damage_tracker: &mut OutputDamageTracker,
+        elements: &[impl RenderElement<GlesRenderer>],
+        states: RenderElementStates,
+        screencopy: &Screencopy,
+        reference_luminance: f64,
+    ) -> anyhow::Result<Option<SyncPoint>> {
+        let sync = match screencopy.buffer() {
+            ScreencopyBuffer::Dmabuf(dmabuf) => {
+                let sync = render_to_dmabuf(
+                    renderer,
+                    damage_tracker,
+                    dmabuf.clone(),
+                    elements,
+                    states,
+                    reference_luminance,
+                )
+                .context("error rendering to screencopy dmabuf")?;
+                Some(sync)
+            }
+            ScreencopyBuffer::Shm(wl_buffer) => {
+                render_to_shm(
+                    renderer,
+                    damage_tracker,
+                    wl_buffer,
+                    wl_shm::Format::Xrgb8888,
+                    elements,
+                    states,
+                    reference_luminance,
+                )
+                .context("error rendering to screencopy shm buffer")?;
+                None
+            }
+        };
+
     pub fn refresh_mapped_cast_window_rules(&mut self) {
         // O(N^2) but should be fine since there aren't many casts usually.
         self.layout.with_windows_mut(|mapped, _| {
@@ -7269,6 +7347,7 @@ impl Niri {
         let size = transform.transform_size(size);
 
         let scale = Scale::from(output.current_scale().fractional_scale());
+        set_sdr_capture_blend(renderer, self.output_capture_reference_luminance(output));
         let ctx = RenderCtx {
             renderer,
             target: RenderTarget::ScreenCapture,
@@ -7330,6 +7409,7 @@ impl Niri {
         }
         let pointer_count = elements.len();
 
+        set_sdr_capture_blend(renderer, self.output_capture_reference_luminance(output));
         let ctx = RenderCtx {
             renderer,
             target,
@@ -7508,6 +7588,7 @@ impl Niri {
             let size = transform.transform_size(size);
 
             let scale = output.current_scale().fractional_scale();
+            set_sdr_capture_blend(renderer, self.output_capture_reference_luminance(output));
             let ctx = RenderCtx {
                 renderer,
                 target: RenderTarget::ScreenCapture,
