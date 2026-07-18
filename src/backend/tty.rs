@@ -2614,7 +2614,7 @@ impl Tty {
                     "DRM frame prepared (swapchain composition vs direct primary-plane scanout)",
                 );
                 if needs_sync {
-                    if let PrimaryPlaneElement::Swapchain(element) = res.primary_element {
+                    if let PrimaryPlaneElement::Swapchain(element) = &res.primary_element {
                         let _span = tracy_client::span!("wait for completion");
                         trace!(
                             target: GPU_LOG_TARGET,
@@ -2623,6 +2623,17 @@ impl Tty {
                         );
                         if let Err(err) = element.sync.wait() {
                             warn!("error waiting for frame completion: {err:?}");
+                        }
+                    }
+                }
+
+                // Stamp the frame's render fence onto the sampled buffers, so explicit-sync
+                // release points signal on GPU completion rather than on buffer replacement.
+                if niri.syncobj_state.is_some() && !res.is_empty {
+                    if let PrimaryPlaneElement::Swapchain(element) = &res.primary_element {
+                        let _span = tracy_client::span!("export release fence");
+                        if let Some(fence) = element.sync.export() {
+                            niri.stamp_release_fences(output, fence.as_fd());
                         }
                     }
                 }
