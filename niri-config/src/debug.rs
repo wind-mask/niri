@@ -29,6 +29,7 @@ pub struct Debug {
     pub disable_10bit_output: bool,
     pub nested_show_host_cursor: bool,
     pub force_tearing: bool,
+    pub vulkan_renderer: bool,
 }
 
 #[derive(knuffel::Decode, Debug, Default, PartialEq)]
@@ -82,6 +83,8 @@ pub struct DebugPart {
     #[knuffel(child)]
     pub nested_show_host_cursor: Option<Flag>,
     pub force_tearing: Option<Flag>,
+    #[knuffel(child)]
+    pub vulkan_renderer: Option<Flag>,
 }
 
 impl MergeWith<DebugPart> for Debug {
@@ -110,6 +113,7 @@ impl MergeWith<DebugPart> for Debug {
             disable_10bit_output,
             nested_show_host_cursor,
             force_tearing,
+            vulkan_renderer,
         );
 
         merge_clone_opt!((self, part), preview_render, render_drm_device);

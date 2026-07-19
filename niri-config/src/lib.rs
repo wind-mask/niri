@@ -3055,6 +3055,7 @@ mod tests {
                 disable_10bit_output: false,
                 nested_show_host_cursor: false,
                 force_tearing: false,
+                vulkan_renderer: false,
             },
             workspaces: [
                 Workspace {

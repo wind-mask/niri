@@ -209,9 +209,10 @@ pub trait LayoutElement {
     }
 
     /// Renders the background effect behind the main surface of the element.
-    fn render_background_effect(
+    #[allow(clippy::too_many_arguments)]
+    fn render_background_effect<R: NiriRenderer>(
         &self,
-        _ctx: RenderCtx<GlesRenderer>,
+        _ctx: RenderCtx<R>,
         _geometry: Rectangle<f64, Logical>,
         _scale: f64,
         _clip_to_geometry: bool,
