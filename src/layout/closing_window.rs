@@ -4,39 +4,41 @@ use std::rc::Rc;
 use anyhow::Context as _;
 use glam::{Mat3, Vec2};
 use niri_config::BlockOutFrom;
-use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::utils::{
     Relocate, RelocateRenderElement, RescaleRenderElement,
 };
 use smithay::backend::renderer::element::{Kind, RenderElement};
-use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture, Uniform};
+use smithay::backend::renderer::gles::Uniform;
 use smithay::backend::renderer::Texture;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Size, Transform};
 use smithay::wayland::compositor::{Blocker, BlockerState};
 
+use super::tile::TileRenderSnapshot;
 use crate::animation::Animation;
+use crate::backend::tty_renderer::TtyOffscreen;
 use crate::niri_render_elements;
-use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
+use crate::render_helpers::renderer::{NiriCaptureRenderer, NiriRenderer};
 use crate::render_helpers::shader_element::ShaderRenderElement;
 use crate::render_helpers::shaders::{mat3_uniform, ProgramType, Shaders};
-use crate::render_helpers::snapshot::RenderSnapshot;
-use crate::render_helpers::texture::{TextureBuffer, TextureRenderElement};
-use crate::render_helpers::{render_to_encompassing_texture, RenderCtx, RenderTarget};
+use crate::render_helpers::texture::{
+    TextureBuffer, TextureRenderElement, UniversalTextureRenderElement,
+};
+use crate::render_helpers::{RenderCtx, RenderTarget};
 use crate::utils::transaction::TransactionBlocker;
 
 #[derive(Debug)]
 pub struct ClosingWindow {
     /// Contents of the window.
-    buffer: TextureBuffer<GlesTexture>,
+    buffer: TextureBuffer<TtyOffscreen>,
 
     /// Contents that are not blocked out, but the background is blocked out.
     ///
     /// If `None` then the background doesn't have any blocked-out surfaces, and normal `buffer`
     /// can be used instead.
-    buffer_with_blocked_out_bg: Option<TextureBuffer<GlesTexture>>,
+    buffer_with_blocked_out_bg: Option<TextureBuffer<TtyOffscreen>>,
 
-    /// Blocked-out contents and their buffer offset, or `None` when hidden.
-    blocked_out_buffer: Option<(TextureBuffer<GlesTexture>, Point<f64, Logical>)>,
+    /// Blocked-out contents of the window.
+    blocked_out_buffer: TextureBuffer<TtyOffscreen>,
 
     /// Where the window should be blocked out from.
     block_out_from: Option<BlockOutFrom>,
@@ -53,6 +55,9 @@ pub struct ClosingWindow {
     /// How much the texture with blocked-out bg should be offset.
     buffer_with_blocked_out_bg_offset: Point<f64, Logical>,
 
+    /// How much the blocked-out texture should be offset.
+    blocked_out_buffer_offset: Point<f64, Logical>,
+
     /// The closing animation.
     anim_state: AnimationState,
 
@@ -62,7 +67,7 @@ pub struct ClosingWindow {
 
 niri_render_elements! {
     ClosingWindowRenderElement => {
-        Texture = RelocateRenderElement<RescaleRenderElement<PrimaryGpuTextureRenderElement>>,
+        Texture = RelocateRenderElement<RescaleRenderElement<UniversalTextureRenderElement>>,
         Shader = ShaderRenderElement,
     }
 }
@@ -91,55 +96,55 @@ impl AnimationState {
 }
 
 impl ClosingWindow {
-    pub fn new<E: RenderElement<GlesRenderer>>(
-        renderer: &mut GlesRenderer,
-        snapshot: RenderSnapshot<E, E>,
+    pub fn new<R>(
+        renderer: &mut R,
+        snapshot: TileRenderSnapshot,
         scale: Scale<f64>,
         geo_size: Size<f64, Logical>,
         pos: Point<f64, Logical>,
         blocker: TransactionBlocker,
         anim: Animation,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<Self>
+    where
+        R: NiriCaptureRenderer,
+        R::Error: Send + Sync + 'static,
+        UniversalTextureRenderElement: RenderElement<R>,
+    {
         let _span = tracy_client::span!("ClosingWindow::new");
 
-        let mut render_to_texture = |elements: Vec<E>| -> anyhow::Result<_> {
-            let (texture, _sync_point, geo) = render_to_encompassing_texture(
-                renderer,
-                scale,
-                Transform::Normal,
-                Fourcc::Abgr8888,
-                &elements,
-            )
-            .context("error rendering to texture")?;
+        let (texture, geo) = snapshot
+            .contents_texture(renderer, scale)
+            .context("error rendering contents")?;
+        let (texture, geo) = (texture.clone(), *geo);
+        let buffer =
+            TextureBuffer::from_texture(renderer, texture, scale, Transform::Normal, Vec::new());
+        let buffer_offset = geo.loc.to_f64().to_logical(scale);
 
-            let buffer = TextureBuffer::from_texture(
-                renderer,
-                texture,
-                scale,
-                Transform::Normal,
-                Vec::new(),
-            );
-
-            let offset = geo.loc.to_f64().to_logical(scale);
-
-            Ok((buffer, offset))
-        };
-
-        let (buffer, buffer_offset) =
-            render_to_texture(snapshot.contents).context("error rendering contents")?;
         let (buffer_with_blocked_out_bg, buffer_with_blocked_out_bg_offset) =
-            if let Some(contents) = snapshot.contents_with_blocked_out_bg {
-                let (buffer, offset) = render_to_texture(contents)
+            if snapshot.contents_with_blocked_out_bg.is_some() {
+                let (texture, geo) = snapshot
+                    .contents_with_blocked_out_bg_texture(renderer, scale)
                     .context("error rendering contents with blocked-out bg")?;
-                (Some(buffer), offset)
+                let (texture, geo) = (texture.clone(), *geo);
+                let buffer = TextureBuffer::from_texture(
+                    renderer,
+                    texture,
+                    scale,
+                    Transform::Normal,
+                    Vec::new(),
+                );
+                (Some(buffer), geo.loc.to_f64().to_logical(scale))
             } else {
                 (None, Point::default())
             };
-        // Both block-out targets include screencasts.
-        let blocked_out_buffer = (!RenderTarget::Screencast.should_hide(snapshot.block_out_from))
-            .then(|| render_to_texture(snapshot.blocked_out_contents))
-            .transpose()
+
+        let (texture, geo) = snapshot
+            .blocked_out_texture(renderer, scale)
             .context("error rendering blocked-out contents")?;
+        let (texture, geo) = (texture.clone(), *geo);
+        let blocked_out_buffer =
+            TextureBuffer::from_texture(renderer, texture, scale, Transform::Normal, Vec::new());
+        let blocked_out_buffer_offset = geo.loc.to_f64().to_logical(scale);
 
         Ok(Self {
             buffer,
@@ -150,6 +155,7 @@ impl ClosingWindow {
             pos,
             buffer_offset,
             buffer_with_blocked_out_bg_offset,
+            blocked_out_buffer_offset,
             anim_state: AnimationState::new(blocker, anim),
             random_seed: fastrand::f32(),
         })
@@ -174,15 +180,14 @@ impl ClosingWindow {
         }
     }
 
-    pub fn render(
+    pub fn render<R: NiriRenderer>(
         &self,
-        ctx: RenderCtx<GlesRenderer>,
+        ctx: RenderCtx<R>,
         view_rect: Rectangle<f64, Logical>,
         scale: Scale<f64>,
-    ) -> Option<ClosingWindowRenderElement> {
+    ) -> ClosingWindowRenderElement {
         let (buffer, offset) = if ctx.target.should_block_out(self.block_out_from) {
-            let (buffer, offset) = self.blocked_out_buffer.as_ref()?;
-            (buffer, *offset)
+            (&self.blocked_out_buffer, self.blocked_out_buffer_offset)
         } else if ctx.target != RenderTarget::Output && self.buffer_with_blocked_out_bg.is_some() {
             (
                 self.buffer_with_blocked_out_bg.as_ref().unwrap(),
@@ -203,7 +208,7 @@ impl ClosingWindow {
                     Kind::Unspecified,
                 );
 
-                let elem = PrimaryGpuTextureRenderElement(elem);
+                let elem = UniversalTextureRenderElement(elem);
                 let elem = RescaleRenderElement::from_element(elem, Point::from((0, 0)), 1.);
 
                 let mut location = self.pos + offset;
@@ -214,7 +219,7 @@ impl ClosingWindow {
                     Relocate::Relative,
                 );
 
-                return Some(elem.into());
+                return elem.into();
             }
             AnimationState::Animating(anim) => anim,
         };
@@ -249,7 +254,7 @@ impl ClosingWindow {
             let geo_to_tex =
                 Mat3::from_translation(-tex_loc / tex_size) * Mat3::from_scale(geo_size / tex_size);
 
-            let elem = ShaderRenderElement::new(
+            return ShaderRenderElement::new(
                 ProgramType::Close,
                 view_rect.size,
                 None,
@@ -263,14 +268,11 @@ impl ClosingWindow {
                     Uniform::new("niri_clamped_progress", clamped_progress as f32),
                     Uniform::new("niri_random_seed", self.random_seed),
                 ]),
-                HashMap::from([(
-                    String::from("niri_tex"),
-                    crate::backend::tty_renderer::TtyOffscreen::Gles(buffer.texture().clone()),
-                )]),
+                HashMap::from([(String::from("niri_tex"), buffer.texture().clone())]),
                 Kind::Unspecified,
             )
-            .with_location(Point::from((0., 0.)));
-            return Some(elem.into());
+            .with_location(Point::from((0., 0.)))
+            .into();
         }
 
         let elem = TextureRenderElement::from_texture_buffer(
@@ -282,7 +284,7 @@ impl ClosingWindow {
             Kind::Unspecified,
         );
 
-        let elem = PrimaryGpuTextureRenderElement(elem);
+        let elem = UniversalTextureRenderElement(elem);
 
         let center = self.geo_size.to_point().downscale(2.);
         let elem = RescaleRenderElement::from_element(
@@ -299,6 +301,6 @@ impl ClosingWindow {
             Relocate::Relative,
         );
 
-        Some(elem.into())
+        elem.into()
     }
 }
