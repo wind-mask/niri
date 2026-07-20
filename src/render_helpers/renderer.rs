@@ -16,7 +16,6 @@ pub trait NiriRenderer:
     + ImportMem
     + ExportMem
     + Bind<Dmabuf>
-    + Offscreen<GlesTexture>
     + Renderer<TextureId = Self::NiriTextureId, Error = Self::NiriError>
     + AsGlesRenderer
     + AsVulkanRenderer
@@ -40,7 +39,6 @@ where
         + ImportMem
         + ExportMem
         + Bind<Dmabuf>
-        + Offscreen<GlesTexture>
         + AsGlesRenderer
         + AsVulkanRenderer
         + HasOffscreen
@@ -75,6 +73,12 @@ impl AsGlesRenderer for TtyRenderer<'_> {
             TtyRenderer::Gles(renderer) => Some(renderer.as_mut()),
             TtyRenderer::Vulkan(_) => None,
         }
+    }
+}
+
+impl AsGlesRenderer for smithay::backend::renderer::vulkan::VulkanRenderer {
+    fn as_gles_renderer(&mut self) -> Option<&mut GlesRenderer> {
+        None
     }
 }
 
@@ -478,6 +482,18 @@ impl AsVulkanRenderer for TtyRenderer<'_> {
         match self {
             TtyRenderer::Gles(_) => None,
             TtyRenderer::Vulkan(renderer) => Some(renderer.as_mut()),
+        }
+    }
+}
+
+impl AsVulkanRenderer for smithay::backend::renderer::vulkan::VulkanRenderer {
+    fn as_vulkan_renderer(
+        &mut self,
+    ) -> Option<&mut smithay::backend::renderer::vulkan::VulkanRenderer> {
+        Some(self)
+    }
+}
+
 /// The offscreen render target texture type of a renderer.
 pub trait HasOffscreen: Renderer {
     type Offscreen: Texture + Clone + Send + 'static;
@@ -522,6 +538,25 @@ impl HasOffscreen for TtyRenderer<'_> {
 
     fn wrap_texture(texture: Self::TextureId) -> TtyOffscreen {
         TtyOffscreen::Multi(texture)
+    }
+}
+
+impl HasOffscreen for smithay::backend::renderer::vulkan::VulkanRenderer {
+    type Offscreen = smithay::backend::renderer::vulkan::VulkanTexture;
+
+    fn wrap_offscreen(texture: Self::Offscreen) -> TtyOffscreen {
+        TtyOffscreen::Vulkan(texture)
+    }
+
+    fn unwrap_offscreen(texture: &mut TtyOffscreen) -> Option<&mut Self::Offscreen> {
+        match texture {
+            TtyOffscreen::Vulkan(texture) => Some(texture),
+            _ => None,
+        }
+    }
+
+    fn wrap_texture(texture: Self::TextureId) -> TtyOffscreen {
+        TtyOffscreen::Vulkan(texture)
     }
 }
 
