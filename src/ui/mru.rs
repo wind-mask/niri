@@ -17,13 +17,13 @@ use smithay::backend::renderer::element::utils::{
     Relocate, RelocateRenderElement, RescaleRenderElement,
 };
 use smithay::backend::renderer::element::{Kind, RenderElement};
-use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::Color32F;
 use smithay::input::keyboard::Keysym;
 use smithay::output::Output;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Size, Transform};
 
 use crate::animation::{Animation, Clock};
+use crate::backend::tty_renderer::TtyOffscreen;
 use crate::layout::focus_ring::{FocusRing, FocusRingRenderElement};
 use crate::layout::{Layout, LayoutElement as _, LayoutElementRenderElement};
 use crate::niri::Niri;
@@ -32,10 +32,11 @@ use crate::render_helpers::border::BorderRenderElement;
 use crate::render_helpers::clipped_surface::ClippedSurfaceRenderElement;
 use crate::render_helpers::gradient_fade_texture::GradientFadeTextureRenderElement;
 use crate::render_helpers::offscreen::{OffscreenBuffer, OffscreenRenderElement};
-use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
-use crate::render_helpers::texture::{TextureBuffer, TextureRenderElement};
+use crate::render_helpers::texture::{
+    TextureBuffer, TextureRenderElement, UniversalTextureRenderElement,
+};
 use crate::render_helpers::RenderCtx;
 use crate::utils::{
     baba_is_float_offset, output_size, round_logical_in_physical, to_physical_precise_round,
@@ -118,7 +119,7 @@ niri_render_elements! {
 niri_render_elements! {
     WindowMruUiRenderElement<R> => {
         SolidColor = SolidColorRenderElement,
-        TextureElement = PrimaryGpuTextureRenderElement,
+        TextureElement = UniversalTextureRenderElement,
         GradientFadeElem = GradientFadeTextureRenderElement,
         FocusRing = FocusRingRenderElement,
         Offscreen = OffscreenRenderElement,
@@ -185,7 +186,7 @@ struct MoveAnimation {
     from: f64,
 }
 
-type MruTexture = TextureBuffer<GlesTexture>;
+type MruTexture = TextureBuffer<TtyOffscreen>;
 
 /// Cached title texture.
 #[derive(Debug, Default)]
@@ -322,9 +323,9 @@ impl Thumbnail {
         size.to_physical_precise_round(scale).to_logical(scale)
     }
 
-    fn title_texture(
+    fn title_texture<R: NiriRenderer>(
         &self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut R,
         mapped: &Mapped,
         scale: f64,
     ) -> Option<MruTexture> {
@@ -466,9 +467,7 @@ impl Thumbnail {
         });
 
         let mut title_size = None;
-        let title_texture = ctx
-            .as_gles()
-            .and_then(|gles_ctx| self.title_texture(gles_ctx.renderer, mapped, scale));
+        let title_texture = self.title_texture(ctx.renderer, mapped, scale);
         let title_texture = title_texture.map(|texture| {
             let mut size = texture.logical_size();
             size.w = f64::min(size.w, preview_geo.size.w);
@@ -504,14 +503,12 @@ impl Thumbnail {
                 Kind::Unspecified,
             );
 
-            let program = ctx
-                .as_gles()
-                .and_then(|gles_ctx| GradientFadeTextureRenderElement::shader(gles_ctx.renderer));
+            let program = GradientFadeTextureRenderElement::shader(ctx.renderer);
             if let Some(program) = program {
                 let elem = GradientFadeTextureRenderElement::new(texture, program);
                 push(WindowMruUiRenderElement::GradientFadeElem(elem));
             } else {
-                let elem = PrimaryGpuTextureRenderElement(texture);
+                let elem = UniversalTextureRenderElement(texture);
                 push(WindowMruUiRenderElement::TextureElement(elem));
             }
         }
@@ -1580,17 +1577,16 @@ impl Inner {
         let output_size = output_size(&self.output);
         let scale = self.output.current_scale().fractional_scale();
 
-        let panel_texture = ctx.as_gles().and_then(|gles_ctx| {
-            self.scope_panel
-                .borrow_mut()
-                .get(gles_ctx.renderer, scale, self.wmru.scope)
-        });
+        let panel_texture = self
+            .scope_panel
+            .borrow_mut()
+            .get(ctx.renderer, scale, self.wmru.scope);
         if let Some(texture) = panel_texture {
             let padding = round_logical_in_physical(scale, f64::from(PANEL_PADDING));
 
             let size = texture.logical_size();
             let location = Point::new((output_size.w - size.w) / 2., padding * 2.);
-            let elem = PrimaryGpuTextureRenderElement(TextureRenderElement::from_texture_buffer(
+            let elem = UniversalTextureRenderElement(TextureRenderElement::from_texture_buffer(
                 texture.clone(),
                 location,
                 1.,
@@ -1654,7 +1650,12 @@ impl Inner {
 }
 
 impl TitleTexture {
-    fn get(&mut self, renderer: &mut GlesRenderer, title: &str, scale: f64) -> Option<MruTexture> {
+    fn get<R: NiriRenderer>(
+        &mut self,
+        renderer: &mut R,
+        title: &str,
+        scale: f64,
+    ) -> Option<MruTexture> {
         if self.title != title || self.scale != scale {
             self.texture = None;
             self.title = title.to_owned();
@@ -1675,8 +1676,8 @@ impl TitleTexture {
     }
 }
 
-fn generate_title_texture(
-    renderer: &mut GlesRenderer,
+fn generate_title_texture<R: NiriRenderer>(
+    renderer: &mut R,
     title: &str,
     scale: f64,
 ) -> anyhow::Result<MruTexture> {
@@ -1720,13 +1721,13 @@ fn generate_title_texture(
         Vec::new(),
     )?;
 
-    Ok(buffer)
+    Ok(buffer.map_texture(R::wrap_texture))
 }
 
 impl ScopePanel {
-    fn get(
+    fn get<R: NiriRenderer>(
         &mut self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut R,
         scale: f64,
         scope: MruScope,
     ) -> Option<MruTexture> {
@@ -1742,8 +1743,8 @@ impl ScopePanel {
     }
 }
 
-fn generate_scope_panels(
-    renderer: &mut GlesRenderer,
+fn generate_scope_panels<R: NiriRenderer>(
+    renderer: &mut R,
     scale: f64,
 ) -> anyhow::Result<[MruTexture; 3]> {
     fn make_panel_text(idx: usize) -> String {
@@ -1783,7 +1784,11 @@ fn generate_scope_panels(
     ])
 }
 
-fn render_panel(renderer: &mut GlesRenderer, scale: f64, text: &str) -> anyhow::Result<MruTexture> {
+fn render_panel<R: NiriRenderer>(
+    renderer: &mut R,
+    scale: f64,
+    text: &str,
+) -> anyhow::Result<MruTexture> {
     let _span = tracy_client::span!("mru::render_panel");
 
     let mut font = FontDescription::from_string(FONT);
@@ -1842,7 +1847,7 @@ fn render_panel(renderer: &mut GlesRenderer, scale: f64, text: &str) -> anyhow::
         Vec::new(),
     )?;
 
-    Ok(buffer)
+    Ok(buffer.map_texture(R::wrap_texture))
 }
 
 /// Returns key bindings available when the MRU UI is open.
