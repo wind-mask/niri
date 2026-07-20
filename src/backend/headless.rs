@@ -244,6 +244,10 @@ impl Headless {
         None
     }
 
+    pub fn renderer(&mut self) -> Option<&mut GlesRenderer> {
+        self.renderer.as_mut()
+    }
+
     pub fn render(&mut self, niri: &mut Niri, output: &Output) -> RenderResult {
         let now = get_monotonic_time();
 

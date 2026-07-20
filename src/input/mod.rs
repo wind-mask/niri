@@ -1004,7 +1004,7 @@ impl State {
             Action::ScreenshotScreen(write_to_disk, show_pointer, path) => {
                 let active = self.niri.layout.active_output().cloned();
                 if let Some(active) = active {
-                    self.backend.with_primary_renderer(|renderer| {
+                    crate::with_primary_renderer_any!(self.backend, |renderer| {
                         if let Err(err) = self.niri.screenshot(
                             renderer,
                             &active,
@@ -1042,7 +1042,7 @@ impl State {
             Action::ScreenshotWindow(write_to_disk, show_pointer, path) => {
                 let focus = self.niri.layout.focus_with_output();
                 if let Some((mapped, output)) = focus {
-                    self.backend.with_primary_renderer(|renderer| {
+                    crate::with_primary_renderer_any!(self.backend, |renderer| {
                         if let Err(err) = self.niri.screenshot_window(
                             renderer,
                             output,
@@ -1064,7 +1064,7 @@ impl State {
             } => {
                 let id = MappedId::specific(id);
                 if let Some((mapped, Some(output))) = self.niri.find_mapped_output_by_id(id) {
-                    self.backend.with_primary_renderer(|renderer| {
+                    crate::with_primary_renderer_any!(self.backend, |renderer| {
                         if let Err(err) = self.niri.screenshot_window(
                             renderer,
                             output,
