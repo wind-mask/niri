@@ -18,6 +18,7 @@ pub trait NiriRenderer:
     + Offscreen<GlesTexture>
     + Renderer<TextureId = Self::NiriTextureId, Error = Self::NiriError>
     + AsGlesRenderer
+    + AsVulkanRenderer
 {
     // Associated types to work around the instability of associated type bounds.
     type NiriTextureId: Texture + Clone + Send + 'static + PassSource;
@@ -30,7 +31,13 @@ pub trait NiriRenderer:
 
 impl<R> NiriRenderer for R
 where
-    R: ImportAll + ImportMem + ExportMem + Bind<Dmabuf> + Offscreen<GlesTexture> + AsGlesRenderer,
+    R: ImportAll
+        + ImportMem
+        + ExportMem
+        + Bind<Dmabuf>
+        + Offscreen<GlesTexture>
+        + AsGlesRenderer
+        + AsVulkanRenderer,
     R::TextureId: Texture + Clone + Send + 'static + PassSource,
     R::Error:
         std::error::Error + Send + Sync + From<<GlesRenderer as RendererSuper>::Error> + 'static,
@@ -439,6 +446,29 @@ mod gpu_diagnostics_tests {
         assert!(note_buffer_state_logged(other, 8));
     }
 
+
+/// Trait for getting the underlying `VulkanRenderer`, if any.
+pub trait AsVulkanRenderer {
+    fn as_vulkan_renderer(
+        &mut self,
+    ) -> Option<&mut smithay::backend::renderer::vulkan::VulkanRenderer>;
+}
+
+impl AsVulkanRenderer for GlesRenderer {
+    fn as_vulkan_renderer(
+        &mut self,
+    ) -> Option<&mut smithay::backend::renderer::vulkan::VulkanRenderer> {
+        None
+    }
+}
+
+impl AsVulkanRenderer for TtyRenderer<'_> {
+    fn as_vulkan_renderer(
+        &mut self,
+    ) -> Option<&mut smithay::backend::renderer::vulkan::VulkanRenderer> {
+        match self {
+            TtyRenderer::Gles(_) => None,
+            TtyRenderer::Vulkan(renderer) => Some(renderer.as_mut()),
 /// The offscreen render target texture type of a renderer.
 pub trait HasOffscreen: Renderer {
     type Offscreen: Texture + Clone + Send + 'static;
