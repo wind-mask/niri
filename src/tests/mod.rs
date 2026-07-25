@@ -12,6 +12,7 @@ mod floating;
 mod fullscreen;
 mod layer_shell;
 mod remove_output;
+mod suspended;
 mod transactions;
 mod upscaling;
 mod virtual_pointer;
