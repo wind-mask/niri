@@ -867,8 +867,16 @@ impl GammaControlHandler for State {
     fn set_gamma(&mut self, output: &Output, ramp: Option<Vec<u16>>) -> Option<()> {
         let tty = self.backend.tty_checked()?;
 
-        match tty.set_gamma(output, ramp) {
-            Ok(()) => Some(()),
+        let res = tty.set_gamma(output, ramp);
+        // A deferred change needs a frame to disable the post-blend encode offload.
+        let pending = tty.has_pending_gamma_change(output);
+        match res {
+            Ok(()) => {
+                if pending {
+                    self.niri.queue_redraw(output);
+                }
+                Some(())
+            }
             Err(err) => {
                 warn!("error setting gamma for output {}: {err:?}", output.name());
                 None
