@@ -2607,6 +2607,18 @@ fn reset_damage_tracker_if_changed(
     }
 }
 
+fn reset_damage_tracker(tracker: &mut OutputDamageTracker) {
+    let OutputModeSource::Static {
+        size,
+        scale,
+        transform,
+    } = tracker.mode().clone()
+    else {
+        unreachable!("damage tracker must have static mode");
+    };
+    *tracker = OutputDamageTracker::new(size, scale, transform);
+}
+
 impl Niri {
     pub fn new(
         config: Rc<RefCell<Config>>,
@@ -6372,7 +6384,7 @@ impl Niri {
                 target_presentation_time,
             ) {
                 // Report full damage next time.
-                s.damage_tracker = OutputDamageTracker::new(size, scale, transform);
+                reset_damage_tracker(&mut s.damage_tracker);
             }
         }
 
@@ -6534,6 +6546,12 @@ impl Niri {
 
             // Recreate the damage tracker if the cursor buffer size or output scale changed.
             reset_damage_tracker_if_changed(&mut s.damage_tracker, size, scale, Transform::Normal);
+<<<<<<< HEAD
+=======
+
+            let elements = cached_elements
+                .get_or_insert_with(|| self.render_cursor_for_capture(renderer, output));
+>>>>>>> b5210134 (niri: extract damage tracker helper)
 
             let (damage, states) = s.damage_tracker.damage_output(1, elements).unwrap();
             if damage.is_none() {
