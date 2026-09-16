@@ -107,7 +107,7 @@ use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::wlr_layer::{self, Layer, WlrLayerShellState};
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::XdgShellState;
-use smithay::wayland::shm::ShmState;
+use smithay::wayland::shm::{self, ShmState};
 #[cfg(test)]
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::socket::ListeningSocketSource;
@@ -6546,12 +6546,6 @@ impl Niri {
 
             // Recreate the damage tracker if the cursor buffer size or output scale changed.
             reset_damage_tracker_if_changed(&mut s.damage_tracker, size, scale, Transform::Normal);
-<<<<<<< HEAD
-=======
-
-            let elements = cached_elements
-                .get_or_insert_with(|| self.render_cursor_for_capture(renderer, output));
->>>>>>> b5210134 (niri: extract damage tracker helper)
 
             let (damage, states) = s.damage_tracker.damage_output(1, elements).unwrap();
             if damage.is_none() {
