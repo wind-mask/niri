@@ -1112,9 +1112,16 @@ impl State {
                 }
 
                 let render_node = self.backend.primary_render_node();
-                self.backend.with_primary_renderer(|renderer| {
-                    window_capture_constraints(renderer, render_node, mapped, output)
-                })
+                image_copy_capture_impl::primary_render_formats(&mut self.backend).map(
+                    |render_formats| {
+                        window_capture_constraints(
+                            render_formats.as_ref(),
+                            render_node,
+                            mapped,
+                            output,
+                        )
+                    },
+                )
             } else if let Some(output) = live_output(&self.niri, &source) {
                 let Some(mode) = output.current_mode() else {
                     return false;

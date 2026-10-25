@@ -275,14 +275,14 @@ fn dynamic_cast_placeholder_size(niri: &Niri) -> Size<i32, BufferCoords> {
 /// xdg-desktop-portal-luminous) capture through their dmabuf path, and fail hard when the
 /// session doesn't offer one.
 fn dynamic_cast_placeholder_constraints(
-    renderer: &mut GlesRenderer,
+    render_formats: Option<&FormatSet>,
     render_node: Option<DrmNode>,
     size: Size<i32, BufferCoords>,
 ) -> BufferConstraints {
     BufferConstraints {
         size,
         shm: vec![wl_shm::Format::Xrgb8888, wl_shm::Format::Argb8888],
-        dma: capture_dmabuf_constraints(renderer, render_node),
+        dma: capture_dmabuf_constraints_from_formats(render_formats, render_node, true),
     }
 }
 
@@ -363,19 +363,36 @@ pub fn refresh_dynamic_cast_constraints(
     let render_node = backend.primary_render_node();
     // We can't drop the session if this fails: it just keeps showing nothing until the
     // constraints can be updated.
-    let _ = refresh_session_constraints(backend, s, |renderer| match &target {
+    let Some(render_formats) = primary_render_formats(backend) else {
+        return;
+    };
+    let constraints = match &target {
         None => Some(dynamic_cast_placeholder_constraints(
-            renderer,
+            render_formats.as_ref(),
             render_node,
             dynamic_cast_placeholder_size(niri),
         )),
         Some(DynamicCastTarget::Output(output)) => {
-            output_capture_constraints(renderer, render_node, output)
+            output_capture_constraints(render_formats.as_ref(), render_node, output)
         }
         Some(DynamicCastTarget::Window { mapped, output }) => Some(window_capture_constraints(
-            renderer, render_node, mapped, output,
+            render_formats.as_ref(),
+            render_node,
+            mapped,
+            output,
         )),
-    });
+    };
+
+    let Some(constraints) = constraints else {
+        return;
+    };
+
+    // Cannot capture a frame for outdated constraints, so fail it before sending the new
+    // constraints (otherwise clients which re-negotiate on failure may miss the new `done`).
+    if let Some(frame) = s.pending_frame.take() {
+        frame.fail(CaptureFailureReason::BufferConstraints);
+    }
+    s.session.update_constraints(constraints);
 }
 
 /// Buffer constraints for capturing an output.
@@ -437,7 +454,7 @@ pub fn output_capture_constraints(
 
 /// Buffer constraints for capturing a window.
 pub fn window_capture_constraints(
-    renderer: &GlesRenderer,
+    render_formats: Option<&FormatSet>,
     render_node: Option<DrmNode>,
     mapped: &Mapped,
     output: &Output,
@@ -448,23 +465,21 @@ pub fn window_capture_constraints(
     BufferConstraints {
         size: Size::from((size.w, size.h)),
         shm: vec![wl_shm::Format::Argb8888, wl_shm::Format::Xrgb8888],
-        dma: capture_dmabuf_constraints(renderer, render_node, true),
+        dma: capture_dmabuf_constraints_from_formats(render_formats, render_node, true),
     }
 }
 
-fn capture_dmabuf_constraints(
-    renderer: &GlesRenderer,
+/// Dmabuf constraints built from the primary renderer's drawable formats.
+fn capture_dmabuf_constraints_from_formats(
+    render_formats: Option<&FormatSet>,
     render_node: Option<DrmNode>,
     needs_alpha: bool,
 ) -> Option<DmabufConstraints> {
     let node = render_node?;
-    let egl = renderer.egl_context();
+    let render_formats = render_formats?;
 
-    // Offer all formats the renderer can draw into to avoid unnecessary
-    // conversions, preserving the original order (many clients depend on
-    // the order being stable to select the same format when renegotiating).
     let mut formats: Vec<(Fourcc, Vec<Modifier>)> = Vec::new();
-    for format in egl.dmabuf_render_formats().iter() {
+    for format in render_formats.iter() {
         match formats.iter_mut().find(|(code, _)| *code == format.code) {
             Some((_, modifiers)) => modifiers.push(format.modifier),
             None => formats.push((format.code, vec![format.modifier])),
@@ -485,6 +500,7 @@ fn capture_dmabuf_constraints(
 
     Some(DmabufConstraints { node, formats })
 }
+
 
 #[derive(Clone, Copy)]
 pub struct CursorCaptureGeometry {
@@ -586,44 +602,34 @@ impl ImageCopyCaptureHandler for State {
                 _ => None,
             };
 
-            if target.is_none() {
-                // Nothing picked yet: hand out the placeholder constraints. Try to include the
-                // dmabuf formats: clients that feed a PipeWire stream capture through their
-                // dmabuf path.
-                let size = dynamic_cast_placeholder_size(&self.niri);
-                let render_node = self.backend.primary_render_node();
-                return self
-                    .backend
-                    .with_primary_renderer(|renderer| {
-                        dynamic_cast_placeholder_constraints(renderer, render_node, size)
-                    })
-                    .or_else(|| Some(dynamic_cast_placeholder_constraints_shm_only(size)));
-            }
-
             let render_node = self.backend.primary_render_node();
-            return self
-                .backend
-                .with_primary_renderer(|renderer| match &target {
-                    None => Some(dynamic_cast_placeholder_constraints(
-                        renderer,
+            let size = dynamic_cast_placeholder_size(&self.niri);
+            // Nothing picked yet 时也尽量给出 dmabuf 格式：走 PipeWire 的客户端依赖它。
+            let fallback = || Some(dynamic_cast_placeholder_constraints_shm_only(size));
+
+            // 没有主渲染器时无法给出 dmabuf 约束，退化为 shm-only。
+            let Some(render_formats) = primary_render_formats(&mut self.backend) else {
+                return fallback();
+            };
+
+            return match &target {
+                None => Some(dynamic_cast_placeholder_constraints(
+                    render_formats.as_ref(),
+                    render_node,
+                    size,
+                )),
+                Some(DynamicCastTarget::Output(output)) => {
+                    output_capture_constraints(render_formats.as_ref(), render_node, output)
+                }
+                Some(DynamicCastTarget::Window { mapped, output }) => {
+                    Some(window_capture_constraints(
+                        render_formats.as_ref(),
                         render_node,
-                        dynamic_cast_placeholder_size(&self.niri),
-                    )),
-                    Some(DynamicCastTarget::Output(output)) => {
-                        output_capture_constraints(renderer, render_node, output)
-                    }
-                    Some(DynamicCastTarget::Window { mapped, output }) => {
-                        Some(window_capture_constraints(renderer, render_node, mapped, output))
-                    }
-                })
-                .flatten()
-                // Like with the target not being picked, keep the session alive when we can't
-                // build the real constraints (e.g. no renderer).
-                .or_else(|| {
-                    Some(dynamic_cast_placeholder_constraints_shm_only(
-                        dynamic_cast_placeholder_size(&self.niri),
+                        mapped,
+                        output,
                     ))
-                });
+                }
+            };
         }
 
         if let Some(id) = source_mapped_id(source) {
@@ -712,13 +718,12 @@ impl ImageCopyCaptureHandler for State {
         // That output has to be redrawn for the frame to be completed: like any other cast, the
         // frame is captured together with the output's render pass.
         let frame_source = session.source();
-        let placeholder_output = if source_dynamic_cast(&frame_source)
-            && dynamic_cast_target(&self.niri).is_none()
-        {
-            dynamic_cast_placeholder_output(&self.niri)
-        } else {
-            None
-        };
+        let placeholder_output =
+            if source_dynamic_cast(&frame_source) && dynamic_cast_target(&self.niri).is_none() {
+                dynamic_cast_placeholder_output(&self.niri)
+            } else {
+                None
+            };
         let Some(s) = self
             .niri
             .image_copy_sessions

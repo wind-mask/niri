@@ -36,7 +36,7 @@ use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::snapshot::RenderSnapshot;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::superres::{
-    MagnifiedGeometry, SuperResElement, SuperResolutionPipeline,
+    MagnifiedGeometry, SuperResElement, SuperResKernel, SuperResolutionPipeline,
 };
 use crate::render_helpers::surface::{
     push_elements_from_surface_tree, render_snapshot_from_surface_tree,
@@ -774,7 +774,15 @@ impl LayoutElement for Mapped {
             // Super resolution only replaces how the client buffer is sampled. The window's
             // display geometry, its input handling and everything else stays the same. It applies
             // to every render target, so that screen captures show what is on the screen.
-            match self.superres.kernel(&self.rules.upscaling, self.id.get()) {
+            //
+            // 单 pass 的重采样内核在 GLES 与 Vulkan 上都可用；FSR1 与 CuNNy 要跑 GLES 离屏
+            // 链路，在没有 GLES 渲染器时退回渲染器自带采样。
+            let has_gles = ctx.renderer.as_gles_renderer().is_some();
+            let superres_kernel = self
+                .superres
+                .kernel(&self.rules.upscaling, self.id.get())
+                .filter(|kernel| has_gles || matches!(kernel, SuperResKernel::Filter(_)));
+            match superres_kernel {
                 Some(kernel) => {
                     // Collect the surface elements first, because running the offscreen pass needs
                     // the renderer again.
@@ -803,7 +811,7 @@ impl LayoutElement for Mapped {
                         };
                         let on_screen = view_rect.is_none_or(|view| view.overlaps(elem_rect));
                         let elem = self.superres.element(
-                            renderer,
+                            &mut *ctx.renderer,
                             elem,
                             kernel,
                             scale,
