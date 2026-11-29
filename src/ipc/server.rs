@@ -1032,7 +1032,7 @@ impl State {
                     false,
                 )
             } else {
-                niri_ipc::CastTarget::Nothing {}
+                (niri_ipc::CastTarget::Nothing {}, false)
             };
 
             let stream_id = stream_id.get();

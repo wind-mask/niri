@@ -1073,9 +1073,23 @@ impl XdgDecorationHandler for State {
         }
     }
 
-    fn decoration_destroyed(&mut self, _toplevel: ToplevelSurface) {
-        // We rely on Smithay's decoration_mode (which it resets on its own), and don't track any
-        // state on our own. Nothing to do here.
+    fn decoration_destroyed(&mut self, toplevel: ToplevelSurface) {
+        // The protocol requires the surface to switch back to client-side decorations at the
+        // next commit, unless a new decoration object is created first (in which case
+        // new_decoration() will run before any commit and override this).
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ClientSide);
+        });
+
+        if toplevel.is_initial_configure_sent() {
+            // If this is a mapped window, flag it as needs configure to avoid duplicate configures.
+            let surface = toplevel.wl_surface();
+            if let Some((mapped, _)) = self.niri.layout.find_window_and_output_mut(surface) {
+                mapped.set_needs_configure();
+            } else {
+                toplevel.send_configure();
+            }
+        }
     }
 }
 

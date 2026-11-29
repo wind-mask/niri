@@ -2056,6 +2056,7 @@ impl<'render> RenderElement<TtyRenderer<'render>> for SuperResElement<TtyRendere
                         executed_pass = self.kernel.draw_pass();
                         frame
                             .as_gles_frame()
+                            .expect("gles frame checked above")
                             .override_default_tex_program(program, uniforms);
                         let res = RenderElement::<TtyRenderer<'render>>::draw(
                             &self.inner,
@@ -2079,7 +2080,7 @@ impl<'render> RenderElement<TtyRenderer<'render>> for SuperResElement<TtyRendere
                 context_id,
             } => {
                 match self.cunny_program(
-                    frame.as_gles_frame(),
+                    frame.as_gles_frame().expect("gles frame checked above"),
                     residuals,
                     context_id.clone(),
                     src,
@@ -2089,6 +2090,7 @@ impl<'render> RenderElement<TtyRenderer<'render>> for SuperResElement<TtyRendere
                         executed_pass = self.kernel.draw_pass();
                         frame
                             .as_gles_frame()
+                            .expect("gles frame checked above")
                             .override_default_tex_program(program, uniforms);
                         let res = RenderElement::<TtyRenderer<'render>>::draw(
                             &self.inner,
@@ -2127,7 +2129,7 @@ impl<'render> RenderElement<TtyRenderer<'render>> for SuperResElement<TtyRendere
                 // This loses the multigpu frame's cross-GPU damage bookkeeping, which is why this
                 // has to be revisited together with mixed-GPU support.
                 match draw_fsr1(
-                    frame.as_gles_frame(),
+                    frame.as_gles_frame().expect("gles frame checked above"),
                     texture,
                     context_id.clone(),
                     *sharpness_scale,
@@ -2138,7 +2140,7 @@ impl<'render> RenderElement<TtyRenderer<'render>> for SuperResElement<TtyRendere
                 ) {
                     Some(res) => {
                         executed_pass = "rcas";
-                        res.map_err(TtyRendererError::Render)
+                        res.map_err(Into::into)
                     }
                     None => RenderElement::<TtyRenderer<'render>>::draw(
                         &self.inner,

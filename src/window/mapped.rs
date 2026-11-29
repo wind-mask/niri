@@ -2,9 +2,7 @@ use std::cell::{Cell, Ref, RefCell};
 use std::time::Duration;
 
 use niri_config::{Color, Config, CornerRadius, GradientInterpolation, UpscalingMode, WindowRule};
-use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::{Element as _, Kind};
-use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::desktop::space::SpaceElement as _;
 use smithay::desktop::{PopupKind, PopupManager, Window};
 use smithay::output::{self, Output};
@@ -795,7 +793,7 @@ impl LayoutElement for Mapped {
 
                     let view_rect = self.superres.view_rect();
                     for elem in elements {
-                        let renderer = ctx.renderer.as_gles_renderer();
+                        let _renderer = ctx.renderer.as_gles_renderer();
                         let elem = elem.into_inner();
                         let raw_rect = elem.geometry(scale).to_f64().to_logical(scale);
                         let magnify = magnify.map(|magnify| {
@@ -868,11 +866,15 @@ impl LayoutElement for Mapped {
             // Pop-ups live in the same coordinate space as the window's own content, so they are
             // magnified along with it. They are drawn with the renderer's own sampling rather than
             // with the configured kernel, which is fine for menus and tooltips.
-            let mut push_popup = |elem: WaylandSurfaceRenderElement<R>| match magnify {
+            let mut push_popup = |elem: BlendSurfaceRenderElement<R>| match magnify {
                 Some(magnify) => {
                     let rect = elem.geometry(scale).to_f64().to_logical(scale);
                     let rect = magnify_element_rect(&magnify, location, rect);
-                    push(SuperResElement::plain(elem).with_magnify(rect).into());
+                    push(
+                        SuperResElement::plain(elem.into_inner())
+                            .with_magnify(rect)
+                            .into(),
+                    );
                 }
                 None => push(elem.into()),
             };

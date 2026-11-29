@@ -3,7 +3,7 @@ use smithay::backend::renderer::gles::{GlesFrame, GlesRenderer, GlesTexture};
 #[allow(unused_imports)]
 use smithay::backend::renderer::Frame;
 use smithay::backend::renderer::{
-    Bind, ExportMem, Frame as _, ImportAll, ImportMem, Offscreen, Renderer, RendererSuper, Texture,
+    Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, RendererSuper, Texture,
 };
 
 use crate::backend::tty::{TtyFrame, TtyRenderer};
@@ -458,7 +458,7 @@ mod gpu_diagnostics_tests {
         assert!(!note_buffer_state_logged(other, 7));
         assert!(note_buffer_state_logged(other, 8));
     }
-
+}
 
 /// Trait for getting the underlying `VulkanRenderer`, if any.
 pub trait AsVulkanRenderer {

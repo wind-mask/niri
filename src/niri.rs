@@ -122,7 +122,7 @@ use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::wlr_layer::{self, Layer, WlrLayerShellState};
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::XdgShellState;
-use smithay::wayland::shm::{self, ShmState};
+use smithay::wayland::shm::ShmState;
 #[cfg(test)]
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::socket::ListeningSocketSource;
@@ -181,7 +181,7 @@ use crate::protocols::foreign_toplevel::{self, ForeignToplevelManagerState};
 use crate::protocols::gamma_control::GammaControlManagerState;
 use crate::protocols::mutter_x11_interop::MutterX11InteropManagerState;
 use crate::protocols::output_management::OutputManagementManagerState;
-use crate::protocols::screencopy::{Screencopy, ScreencopyBuffer, ScreencopyManagerState};
+use crate::protocols::screencopy::{Screencopy, ScreencopyManagerState};
 use crate::render_helpers::blend::{
     scanout_color_transform, set_sdr_capture_blend, BlendSurfaceRenderElement, ContentColor,
     DEFAULT_REFERENCE_LUMINANCE,
@@ -195,8 +195,8 @@ use crate::render_helpers::surface::push_elements_from_surface_tree;
 use crate::render_helpers::texture::{TextureBuffer, UniversalTextureRenderElement};
 use crate::render_helpers::xray::{Xray, XrayPos};
 use crate::render_helpers::{
-    encompassing_geo, render_to_encompassing_texture, render_to_shm, render_to_texture,
-    render_to_vec, shaders, CaptureBuffer, RenderCtx, RenderTarget,
+    encompassing_geo, render_to_dmabuf, render_to_encompassing_texture, render_to_shm,
+    render_to_texture, render_to_vec, shaders, CaptureBuffer, RenderCtx, RenderTarget,
 };
 #[cfg(feature = "xdp-gnome-screencast")]
 use crate::screencasting::Screencasting;
@@ -222,6 +222,11 @@ use crate::window::mapped::{MappedId, WindowCastRenderElements};
 use crate::window::{InitialConfigureState, Mapped, ResolvedWindowRules, Unmapped, WindowRef};
 
 const CLEAR_COLOR_LOCKED: [f32; 4] = [0.3, 0.1, 0.1, 1.];
+
+// We'll try to send frame callbacks at least once a second. We'll make a timer that fires once a
+// second, so with the worst timing the maximum interval between two frame callbacks for a surface
+// should be ~1.995 seconds.
+const FRAME_CALLBACK_THROTTLE: Option<Duration> = Some(Duration::from_millis(995));
 
 /// How long to keep ignoring the power key after waking up.
 ///
@@ -1068,7 +1073,7 @@ impl State {
 
         let mut sessions = mem::take(&mut self.niri.image_copy_sessions);
         sessions.retain_mut(|s| {
-            use image_copy_capture_impl::{output_capture_constraints, window_capture_constraints};
+            use image_copy_capture_impl::window_capture_constraints;
 
             let source = s.session.source();
 
@@ -6148,6 +6153,7 @@ impl Niri {
             RedrawState::Idle => unreachable!(),
             RedrawState::Queued => (),
             RedrawState::WaitingForVBlank { .. } => unreachable!(),
+            RedrawState::WaitingForFrameCompletion { .. } => unreachable!(),
             RedrawState::WaitingForEstimatedVBlank(token)
             | RedrawState::WaitingForEstimatedVBlankAndQueued(token) => {
                 output_state.redraw_state = RedrawState::WaitingForEstimatedVBlank(token);
@@ -6208,7 +6214,8 @@ impl Niri {
             // https://github.com/niri-wm/niri/issues/4781
             state @ (RedrawState::Idle
             | RedrawState::Queued
-            | RedrawState::WaitingForVBlank { .. }) => {
+            | RedrawState::WaitingForVBlank { .. }
+            | RedrawState::WaitingForFrameCompletion { .. }) => {
                 error!(
                     "unexpected redraw state for output {name} \
                     (should be WaitingForEstimatedVBlank or WaitingForEstimatedVBlankAndQueued): \
@@ -6651,6 +6658,7 @@ impl Niri {
                             render_element_states,
                             &feedback.render,
                             &feedback.scanout,
+                            &feedback.r#async,
                         )
                     },
                 );
@@ -7312,15 +7320,83 @@ impl Niri {
             error!("session added while rendering image-copy-capture frame");
             sessions.append(&mut self.image_copy_sessions);
         }
+
+        // Dynamic casts with nothing picked yet capture an empty (black) frame. Render it here:
+        // with no elements the render pass just clears the buffer, which is both the wanted
+        // picture and what keeps the client's buffer from holding stale contents.
+        let placeholder_physical = Size::<i32, Physical>::from((mode.size.w, mode.size.h));
+        let placeholder_size = Size::<i32, BufferCoords>::from((mode.size.w, mode.size.h));
+        let empty: &[OutputRenderElements<R>] = &[];
+        for s in &mut sessions {
+            if s.pending_frame.is_none() {
+                continue;
+            }
+
+            let source = s.session.source();
+            if !image_copy_capture_impl::source_dynamic_cast(&source)
+                || image_copy_capture_impl::dynamic_cast_target(self).is_some()
+            {
+                continue;
+            }
+
+            // The placeholder matches one specific output's size; only that output renders it.
+            let Some(constraints) = s.session.current_constraints() else {
+                continue;
+            };
+            if Size::<i32, BufferCoords>::from((constraints.size.w, constraints.size.h))
+                != placeholder_size
+            {
+                continue;
+            }
+
+            let scale = Scale::from(output.current_scale().fractional_scale());
+            reset_damage_tracker_if_changed(
+                &mut s.damage_tracker,
+                placeholder_physical,
+                scale,
+                Transform::Normal,
+            );
+
+            let (damage, states) = s.damage_tracker.damage_output(1, empty).unwrap();
+            let Some(damage) = damage else {
+                // No damage, capture the frame later.
+                continue;
+            };
+
+            let damage: Vec<Rectangle<i32, BufferCoords>> = damage
+                .iter()
+                .map(|dmg| {
+                    Rectangle::new(
+                        (dmg.loc.x, dmg.loc.y).into(),
+                        (dmg.size.w, dmg.size.h).into(),
+                    )
+                })
+                .collect();
+
+            self.capture_image_copy_frame(
+                renderer,
+                s,
+                damage,
+                Transform::Normal,
+                placeholder_size,
+                empty,
+                states,
+                reference_luminance,
+                target_presentation_time,
+            );
+        }
         self.image_copy_sessions = sessions;
     }
 
-    pub fn render_windows_for_image_copy_capture(
+    pub fn render_windows_for_image_copy_capture<R: NiriCaptureRenderer>(
         &mut self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut R,
         output: &Output,
         target_presentation_time: Duration,
-    ) {
+    ) where
+        R::Error: Send + Sync + 'static,
+        WindowCaptureRenderElement<R>: RenderElement<R>,
+    {
         let _span = tracy_client::span!("Niri::render_windows_for_image_copy_capture");
 
         let scale: Scale<f64> = output.current_scale().fractional_scale().into();
@@ -7337,7 +7413,7 @@ impl Niri {
             else {
                 continue;
             };
-            if *win_output != *output {
+            if win_output != *output {
                 continue;
             }
 
@@ -7402,71 +7478,6 @@ impl Niri {
                 // Report full damage next time.
                 s.damage_tracker = OutputDamageTracker::new(size, scale, Transform::Normal);
             }
-        }
-
-        // Dynamic casts with nothing picked yet capture an empty (black) frame. Render it here:
-        // with no elements the render pass just clears the buffer, which is both the wanted
-        // picture and what keeps the client's buffer from holding stale contents.
-        let placeholder_physical = Size::<i32, Physical>::from((mode.size.w, mode.size.h));
-        let placeholder_size = Size::<i32, BufferCoords>::from((mode.size.w, mode.size.h));
-        let empty: &[OutputRenderElements<GlesRenderer>] = &[];
-        for s in &mut sessions {
-            if s.pending_frame.is_none() {
-                continue;
-            }
-
-            let source = s.session.source();
-            if !image_copy_capture_impl::source_dynamic_cast(&source)
-                || image_copy_capture_impl::dynamic_cast_target(self).is_some()
-            {
-                continue;
-            }
-
-            // The placeholder matches one specific output's size; only that output renders it.
-            let Some(constraints) = s.session.current_constraints() else {
-                continue;
-            };
-            if Size::<i32, BufferCoords>::from((constraints.size.w, constraints.size.h))
-                != placeholder_size
-            {
-                continue;
-            }
-
-            let scale = Scale::from(output.current_scale().fractional_scale());
-            reset_damage_tracker_if_changed(
-                &mut s.damage_tracker,
-                placeholder_physical,
-                scale,
-                Transform::Normal,
-            );
-
-            let (damage, states) = s.damage_tracker.damage_output(1, empty).unwrap();
-            let Some(damage) = damage else {
-                // No damage, capture the frame later.
-                continue;
-            };
-
-            let damage: Vec<Rectangle<i32, BufferCoords>> = damage
-                .iter()
-                .map(|dmg| {
-                    Rectangle::new(
-                        (dmg.loc.x, dmg.loc.y).into(),
-                        (dmg.size.w, dmg.size.h).into(),
-                    )
-                })
-                .collect();
-
-            self.capture_image_copy_frame(
-                renderer,
-                s,
-                damage,
-                Transform::Normal,
-                placeholder_size,
-                empty,
-                states,
-                reference_luminance,
-                target_presentation_time,
-            );
         }
 
         // This shouldn't be possible since sessions are only added from the
@@ -7778,21 +7789,18 @@ impl Niri {
         states: RenderElementStates,
         screencopy: &Screencopy,
         reference_luminance: f64,
-    ) -> anyhow::Result<Option<SyncPoint>> {
+    ) -> anyhow::Result<SyncPoint> {
         let sync = match screencopy.buffer() {
-            ScreencopyBuffer::Dmabuf(dmabuf) => {
-                let sync = render_to_dmabuf(
-                    renderer,
-                    damage_tracker,
-                    dmabuf.clone(),
-                    elements,
-                    states,
-                    reference_luminance,
-                )
-                .context("error rendering to screencopy dmabuf")?;
-                Some(sync)
-            }
-            ScreencopyBuffer::Shm(wl_buffer) => {
+            CaptureBuffer::Dma(dmabuf) => render_to_dmabuf(
+                renderer,
+                damage_tracker,
+                dmabuf.clone(),
+                elements,
+                states,
+                reference_luminance,
+            )
+            .context("error rendering to screencopy dmabuf")?,
+            CaptureBuffer::Shm(wl_buffer) => {
                 render_to_shm(
                     renderer,
                     damage_tracker,
@@ -7803,9 +7811,11 @@ impl Niri {
                     reference_luminance,
                 )
                 .context("error rendering to screencopy shm buffer")?;
-                None
+                SyncPoint::signaled()
             }
         };
+        Ok(sync)
+    }
 
     pub fn refresh_mapped_cast_window_rules(&mut self) {
         // O(N^2) but should be fine since there aren't many casts usually.

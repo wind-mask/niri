@@ -43,7 +43,6 @@ use smithay::backend::renderer::multigpu::vulkan::VulkanBackend;
 use smithay::backend::renderer::multigpu::{GpuManager, MultiTexture};
 use smithay::backend::renderer::{
     Bind, ContextId, DebugFlags, ImportDma, ImportEgl, PresentationMode, Renderer as _,
-    RendererSuper,
 };
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
@@ -2671,7 +2670,10 @@ impl Tty {
             scanout_node = %tty_state.node,
         )
         .entered();
-        let cross_gpu_output = renderer.target_as_ref().is_some();
+        let cross_gpu_output = match &renderer {
+            TtyRenderer::Gles(multi) => multi.target_as_ref().is_some(),
+            TtyRenderer::Vulkan(multi) => multi.target_as_ref().is_some(),
+        };
         // Rendering through a second GPU is what the Hybrid work looks at, so that case keeps its
         // DEBUG entry; the same route is logged for every frame of every other output, which is
         // only interesting when the diagnostics are turned all the way up.
@@ -2679,8 +2681,7 @@ impl Tty {
             ($level:ident) => {
                 $level!(
                     target: GPU_LOG_TARGET,
-                    render_gpu = ?GpuDebug::renderer(renderer.as_ref()),
-                    target_gpu = ?renderer.target_as_ref().map(GpuDebug::renderer),
+                    render_gpu = ?renderer.as_gles_renderer().map(|r| GpuDebug::renderer(&*r)),
                     cross_gpu_output,
                     format = ?surface.compositor.format(),
                     "output render route (render GPU executes passes; target GPU receives output)",
@@ -3058,7 +3059,8 @@ impl Tty {
                 // The client buffers are latched only now, at actual KMS submission time.
                 output_state.frame_callback_sequence =
                     output_state.frame_callback_sequence.wrapping_add(1);
-                niri.send_frame_callbacks(output);
+                let monitors_active = niri.monitors_active && self.is_active();
+                niri.send_frame_callbacks(output, monitors_active);
             }
             Err(err) => {
                 warn!("error queueing frame after completion on {name}: {err}");
@@ -3121,7 +3123,7 @@ impl Tty {
         let _span = debug_span!(
             target: GPU_LOG_TARGET,
             "dmabuf-validation",
-            requested_render_gpu = ?GpuDebug::renderer(renderer.as_ref()),
+            requested_render_gpu = ?renderer.as_gles_renderer().map(|r| GpuDebug::renderer(&*r)),
             original_buffer = ?DmabufDebug(dmabuf),
         )
         .entered();
@@ -3135,7 +3137,7 @@ impl Tty {
                 debug!(
                     target: GPU_LOG_TARGET,
                     import_node_hint_after = ?dmabuf.node().map(|node| node.to_string()),
-                    native_texture_in_requested_context = ?native_texture(&texture, &renderer.as_ref().context_id()).as_ref().map(TextureDebug),
+                    native_texture_in_requested_context = ?renderer.as_gles_renderer().and_then(|r| native_texture(&texture, &r.context_id())).as_ref().map(TextureDebug),
                     accepted = true,
                     "dmabuf validation complete; exporter and copy path unknown",
                 );

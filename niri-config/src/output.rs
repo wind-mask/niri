@@ -69,10 +69,10 @@ pub struct Output {
     pub modeline: Option<Modeline>,
     #[knuffel(child)]
     pub variable_refresh_rate: Option<Vrr>,
-    #[knuffel(child, unwrap(argument), default)]
-    pub allow_tearing: TearingMode,
     #[knuffel(child)]
     pub drm_lease: bool,
+    #[knuffel(child, unwrap(argument), default)]
+    pub allow_tearing: TearingMode,
     #[knuffel(child)]
     pub focus_at_startup: bool,
     // Deprecated; use layout.background_color.

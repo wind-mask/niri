@@ -383,6 +383,7 @@ fn maximized_min_size() {
     size: 2000 × 3000, bounds: 1888 × 1048, states: [Maximized, Activated]
     "
     );
+}
 
 /// With the magnify upscaling mode, going fullscreen must not resize the client: niri draws its
 /// content scaled up into the output's area instead.

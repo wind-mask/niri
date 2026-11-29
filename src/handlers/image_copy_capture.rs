@@ -28,7 +28,6 @@ use smithay::wayland::shm;
 use wayland_backend::server::Credentials;
 
 use crate::backend::Backend;
-use crate::cursor::{RenderCursor, XCursor};
 use crate::niri::{CastTarget, Niri, State};
 use crate::protocols::foreign_toplevel::DynamicCastSource;
 use crate::render_helpers::CaptureBuffer;
@@ -238,7 +237,9 @@ pub fn source_window_cast<'a>(
         };
     }
 
-    source_window(niri, source)
+    let id = source_mapped_id(source)?;
+    let (mapped, output) = niri.find_mapped_output_by_id(id)?;
+    Some((mapped, output.cloned()))
 }
 
 /// Window that a session captures right now (following dynamic casts).
@@ -330,7 +331,8 @@ pub fn refresh_dynamic_cast_constraints(
             (mode.size.w, mode.size.h)
         }
         Some(DynamicCastTarget::Window { mapped, output }) => {
-            let size = window_capture_bbox(mapped, output).size;
+            let scale = Scale::from(output.current_scale().fractional_scale());
+            let size = mapped.capture_bbox(scale).size;
             (size.w, size.h)
         }
     };
@@ -641,9 +643,13 @@ impl ImageCopyCaptureHandler for State {
             }
 
             let render_node = self.backend.primary_render_node();
-            self.backend.with_primary_renderer(|renderer| {
-                window_capture_constraints(renderer, render_node, mapped, output)
-            })
+            let render_formats = primary_render_formats(&mut self.backend)?;
+            Some(window_capture_constraints(
+                render_formats.as_ref(),
+                render_node,
+                mapped,
+                output,
+            ))
         } else if let Some(output) = source_output(source) {
             if !self.niri.output_state.contains_key(&output) {
                 return None;
